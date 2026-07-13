@@ -163,6 +163,51 @@ export interface ChunkEncoded {
 
 const schemaCache = new WeakMap<Rpc.Any, Schema.Top>()
 
+const declareSchemaFrom = <Self extends Reply<Rpc.Any>>(options: {
+  readonly tag: Self["_tag"]
+  readonly key: "values" | "exit"
+  readonly wrap: (schema: any) => any
+  readonly extraFields: Schema.Struct.Fields
+  readonly construct: (encoded: any) => Self
+}) =>
+<Param extends Schema.Constraint>(param: Param): Schema.declareConstructor<Self, Self, readonly [Param]> =>
+  Schema.declareConstructor<Self>()(
+    [param],
+    ([param]) => (input, ast, parseOptions) => {
+      if (!isReply(input) || input._tag !== options.tag) {
+        return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
+      }
+      return Effect.mapBothEager(
+        SchemaParser.decodeEffect(options.wrap(param) as Schema.Codec<any, any>)(
+          (input as any)[options.key],
+          parseOptions
+        ),
+        {
+          onFailure: (issue) =>
+            new SchemaIssue.Composite(ast, Option.some(input), [new SchemaIssue.Pointer([options.key], issue)]),
+          onSuccess: (value) => options.construct({ ...input, [options.key]: value })
+        }
+      )
+    },
+    {
+      expected: `Reply.${options.tag}`,
+      toCodecJson: ([param]) =>
+        Schema.link<Self>()(
+          Schema.Struct({
+            _tag: Schema.Literal(options.tag),
+            requestId: SnowflakeFromBigInt,
+            id: SnowflakeFromBigInt,
+            ...options.extraFields,
+            [options.key]: options.wrap(param)
+          }),
+          SchemaTransformation.transform({
+            decode: (encoded) => options.construct(encoded),
+            encode: (result) => ({ ...result })
+          })
+        )
+    }
+  )
+
 /**
  * Represents a streaming RPC reply chunk for a request, carrying a non-empty
  * batch of success values together with the reply id and sequence number.
@@ -237,37 +282,13 @@ export class Chunk<R extends Rpc.Any> extends Data.TaggedClass("Chunk")<{
   static schemaFrom<Success extends Schema.Constraint>(
     success: Success
   ): Schema.declareConstructor<Chunk<Rpc.Any>, Chunk<Rpc.Any>, readonly [Success]> {
-    // TODO: extract to a helper function
-    return Schema.declareConstructor<Chunk<Rpc.Any>>()(
-      [success],
-      ([success]) => (input, ast, options) => {
-        if (!isReply(input) || input._tag !== "Chunk") {
-          return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
-        }
-        return Effect.mapBothEager(SchemaParser.decodeEffect(Schema.NonEmptyArray(success))(input.values, options), {
-          onFailure: (issue) =>
-            new SchemaIssue.Composite(ast, Option.some(input), [new SchemaIssue.Pointer(["values"], issue)]),
-          onSuccess: (values) => new Chunk({ ...input, values } as any)
-        })
-      },
-      {
-        expected: "Reply.Chunk",
-        toCodecJson: ([success]) =>
-          Schema.link<Chunk<Rpc.Any>>()(
-            Schema.Struct({
-              _tag: Schema.Literal("Chunk"),
-              requestId: SnowflakeFromBigInt,
-              id: SnowflakeFromBigInt,
-              sequence: Schema.Number,
-              values: Schema.NonEmptyArray(success)
-            }),
-            SchemaTransformation.transform({
-              decode: (encoded) => new Chunk(encoded),
-              encode: (result) => ({ ...result })
-            })
-          )
-      }
-    )
+    return declareSchemaFrom<Chunk<Rpc.Any>>({
+      tag: "Chunk",
+      key: "values",
+      wrap: (schema) => Schema.NonEmptyArray(schema),
+      extraFields: { sequence: Schema.Number },
+      construct: (encoded) => new Chunk(encoded)
+    })(success)
   }
 
   /**
@@ -347,36 +368,13 @@ export class WithExit<R extends Rpc.Any> extends Data.TaggedClass("WithExit")<{
     WithExit<Rpc.Any>,
     readonly [Schema.Exit<Success, Error, Defect>]
   > {
-    // TODO: extract to a helper function
-    return Schema.declareConstructor<WithExit<Rpc.Any>>()(
-      [exitSchema],
-      ([exit]) => (input, ast, options) => {
-        if (!isReply(input) || input._tag !== "WithExit") {
-          return Effect.fail(new SchemaIssue.InvalidType(ast, Option.some(input)))
-        }
-        return Effect.mapBothEager(SchemaParser.decodeEffect(exit)(input.exit, options), {
-          onFailure: (issue) =>
-            new SchemaIssue.Composite(ast, Option.some(input), [new SchemaIssue.Pointer(["exit"], issue)]),
-          onSuccess: (exit) => new WithExit({ ...input, exit: exit as any })
-        })
-      },
-      {
-        expected: "Reply.WithExit",
-        toCodecJson: ([exit]) =>
-          Schema.link<WithExit<Rpc.Any>>()(
-            Schema.Struct({
-              _tag: Schema.Literal("WithExit"),
-              requestId: SnowflakeFromBigInt,
-              id: SnowflakeFromBigInt,
-              exit
-            }),
-            SchemaTransformation.transform({
-              decode: (encoded) => new WithExit(encoded as any),
-              encode: (result) => ({ ...result })
-            })
-          )
-      }
-    )
+    return declareSchemaFrom<WithExit<Rpc.Any>>({
+      tag: "WithExit",
+      key: "exit",
+      wrap: (schema) => schema,
+      extraFields: {},
+      construct: (encoded) => new WithExit(encoded)
+    })(exitSchema)
   }
 
   /**
